@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "trustcrawler"
+version = "1.0.0"
+description = "AD trust enumeration and abuse path analysis tool"
+requires-python = ">=3.9"
+dependencies = [
+    "ldap3>=2.9",
+    "impacket>=0.11",
+    "rich>=13.0",
+    "click>=8.1",
+]
+
+[project.scripts]
+trustcrawler = "trustcrawler.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["trustcrawler*"]
