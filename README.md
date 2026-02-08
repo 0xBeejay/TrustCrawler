@@ -2,23 +2,30 @@
 
 AD trust enumeration and abuse path analysis tool. Enumerates trust relationships via LDAP, classifies them from attribute bitmasks, identifies viable attack paths, and generates copy-paste commands for common offensive tooling.
 
-Built for pentesters and red teamers working in multi-domain/multi-forest Active Directory environments.
+Built for pentesters and red teamers working in multi-domain/multi-forest Active Directory environments. Designed to run from Kali through proxychains/SOCKS tunnels.
 
 ## Features
 
 - **Trust Enumeration** — Queries `trustedDomain` objects and parses all relevant attributes (`trustDirection`, `trustType`, `trustAttributes`, SID, encryption types)
 - **Trust Classification** — Identifies Parent-Child, Tree-Root, Forest, External, PAM/PIM, and MIT Kerberos trusts from the attribute bitmask
 - **SID Filtering Analysis** — Determines if SID filtering is enabled/disabled and what that means for each trust type
-- **Attack Path Engine** — Maps viable attacks per trust (ExtraSIDs, SID History, Foreign Group Membership, Cross-Trust Kerberoasting, Cross-Forest ADCS, TGT Delegation, Shadow Principals)
-- **Command Generation** — Produces step-by-step commands with prerequisites and notes for both Linux and Windows toolsets
-- **Advanced Collectors** — Enumerates ForeignSecurityPrincipals, vulnerable certificate templates (ESC1-3), and Kerberoastable SPNs
+- **Cross-Trust Querying** — Connects to target domain DCs across trust boundaries via NTLM forwarding to enumerate their data directly
+- **Attack Path Engine** — Maps viable attacks per trust with context-aware severity (downgrades to INFO when collectors confirm a path isn't viable)
+- **Battle-Tested Commands** — Real-world tested command generation that handles AES-only KDCs, proxychains routing, cross-domain LDAP quirks, and Rubeus hash format issues
+- **Advanced Collectors**:
+  - ForeignSecurityPrincipals (queries target domain for source SIDs)
+  - Kerberoastable SPNs (queries target domain directly)
+  - Vulnerable ADCS certificate templates (ESC1-3, cross-forest aware)
+  - Shared account detection (password reuse across trust boundaries)
 - **Rich Output** — Coloured tables, ASCII trust map, severity-rated attack paths, and copy-paste command panels
+- **Brief Mode** — `--brief` shows compact command table while keeping all findings (SPNs, shared accounts, templates) visible
 
 ## Supported Toolsets
 
 | Linux | Windows |
 |-------|---------|
-| Impacket (secretsdump, ticketer, getST, psexec) | Rubeus |
+| Impacket (secretsdump, getTGT, getST, ticketer, psexec, GetUserSPNs) | Rubeus |
+| bloodhound-python | SharpHound |
 | Certipy | Mimikatz |
 | NetExec | Certify |
 | pywerview | PowerView |
@@ -43,22 +50,25 @@ pip install .
 trustcrawler -d corp.local -u admin -p 'Password1' --dc 10.10.1.1
 
 # NTLM hash authentication
-trustcrawler -d corp.local -u admin -H aad3b435:ntlmhash --dc 10.10.1.1
+trustcrawler -d corp.local -u admin -H :ntlmhash --dc 10.10.1.1
 
 # Kerberos authentication (uses KRB5CCNAME)
 trustcrawler -d corp.local -k --dc 10.10.1.1
 
-# Linux commands only
-trustcrawler -d corp.local -u admin -p pass --dc 10.10.1.1 --toolset linux
-
-# Windows commands only
-trustcrawler -d corp.local -u admin -p pass --dc 10.10.1.1 --toolset windows
+# Through proxychains
+proxychains -q trustcrawler -d corp.local -u admin -H :ntlmhash --dc 10.10.1.1
 
 # Focus on a specific trust
-trustcrawler -d corp.local -u admin -p pass --dc 10.10.1.1 --trust child.corp.local
+trustcrawler -d corp.local -u admin -H :ntlmhash --dc 10.10.1.1 --trust target.local
+
+# Brief mode (findings visible, command blocks hidden)
+trustcrawler -d corp.local -u admin -H :ntlmhash --dc 10.10.1.1 --brief
+
+# Linux commands only
+trustcrawler -d corp.local -u admin -H :ntlmhash --dc 10.10.1.1 --toolset linux
 
 # Skip specific collectors
-trustcrawler -d corp.local -u admin -p pass --dc 10.10.1.1 --no-adcs --no-spns
+trustcrawler -d corp.local -u admin -H :ntlmhash --dc 10.10.1.1 --no-adcs --no-spns
 ```
 
 ## Options
@@ -73,6 +83,7 @@ trustcrawler -d corp.local -u admin -p pass --dc 10.10.1.1 --no-adcs --no-spns
 --ldaps             Use LDAPS (port 636)
 --toolset           Command toolset: linux, windows, or all    [default: all]
 --trust             Focus on a specific trust relationship
+--brief             Compact output — skip full command blocks
 --no-adcs           Skip ADCS template enumeration
 --no-spns           Skip SPN enumeration
 --no-foreign        Skip foreign principal enumeration
@@ -84,9 +95,20 @@ TrustCrawler produces:
 
 1. **Trust Map** — ASCII diagram showing all trust relationships with direction arrows
 2. **Summary Table** — Overview of all trusts with SID filtering status, auth type, and attack path counts
-3. **Trust Detail Panels** — Per-trust breakdown of attributes, encryption, and security settings
-4. **Attack Paths** — Severity-rated (CRITICAL/HIGH/MEDIUM/LOW) attack vectors with descriptions and prerequisites
-5. **Command Blocks** — Step-by-step commands grouped by tool, with prereqs and notes
+3. **Trust Detail Panels** — Per-trust breakdown of attributes, encryption, and collector findings (SPN names, shared accounts, template names shown inline)
+4. **Attack Paths** — Severity-rated (CRITICAL/HIGH/MEDIUM/LOW/INFO) attack vectors with context-aware descriptions
+5. **Command Blocks** — Step-by-step commands grouped by tool, with prereqs, notes, and real-world workarounds
+
+## How Cross-Trust Querying Works
+
+For cross-forest trusts, TrustCrawler establishes a separate LDAP connection to the target domain's DC using NTLM authentication forwarded via the trust. This allows querying the target domain directly for:
+
+- ForeignSecurityPrincipals (finds source domain SIDs in target groups)
+- Service accounts with SPNs (for Kerberoasting)
+- ADCS certificate templates (Configuration partition is per-forest)
+- Matching sAMAccountNames (password reuse detection)
+
+Target DC resolution uses TCP DNS (port 53 TCP) via the source DC so it works through proxychains/SOCKS tunnels. Falls back gracefully when target DCs are unreachable.
 
 ## Trust Categories
 
@@ -112,6 +134,17 @@ TrustCrawler produces:
 | Cross-Trust Kerberoasting | Forest | MEDIUM |
 | TGT Delegation Abuse | Forest (NO_TGT_DELEGATION not set) | MEDIUM |
 | Selective Auth Bypass | Forest (CROSS_ORGANIZATION set) | MEDIUM |
+| Cross-Trust Password Reuse | Forest, External | MEDIUM |
+| Cross-Trust BloodHound Collection | Any accessible trust | INFO |
+
+## Command Generation Notes
+
+Commands are tested against real multi-forest AD labs and account for common gotchas:
+
+- **Kerberoasting**: Multi-step flow (AES key → TGT → getST per SPN) because RC4 is often disabled on modern DCs and impacket's single-step cross-domain mode breaks on anonymous SMB and DC routing
+- **Rubeus /spn**: Warns that hash output contains `$USER$DOMAIN` placeholders and provides the actual account names to substitute
+- **BloodHound**: Cross-trust collection requires `-u 'USER@source.domain'` for NTLM forwarding; `-ns` and `--dns-tcp` for proxychains compatibility
+- **krb5.conf**: Kerberos commands note when `/etc/krb5.conf` KDC entries are required and which domains need them
 
 ## Disclaimer
 
