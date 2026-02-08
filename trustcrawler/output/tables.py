@@ -94,21 +94,45 @@ def trust_detail_panel(trust: Trust) -> Panel:
 
     # Foreign principals summary
     if trust.foreign_principals:
+        details = ", ".join(
+            fp.sid.rsplit("-", 1)[-1] for fp in trust.foreign_principals[:5]
+        )
+        if len(trust.foreign_principals) > 5:
+            details += f" (+{len(trust.foreign_principals) - 5} more)"
         table.add_row(
             "Foreign Members",
-            f"[green]{len(trust.foreign_principals)} found[/green]",
+            f"[green]{len(trust.foreign_principals)} found[/green]  [dim]RIDs: {details}[/dim]",
         )
     # ADCS templates
     if trust.cert_templates:
+        names = ", ".join(t.name for t in trust.cert_templates[:5])
+        if len(trust.cert_templates) > 5:
+            names += f" (+{len(trust.cert_templates) - 5} more)"
         table.add_row(
             "Vuln Templates",
-            f"[red]{len(trust.cert_templates)} found[/red]",
+            f"[red]{len(trust.cert_templates)} found[/red]  [dim]{names}[/dim]",
         )
     # SPN targets
     if trust.spn_targets:
+        spns = ", ".join(
+            f"{s.samaccountname} ({s.spn})" for s in trust.spn_targets[:5]
+        )
+        if len(trust.spn_targets) > 5:
+            spns += f" (+{len(trust.spn_targets) - 5} more)"
         table.add_row(
             "SPN Targets",
-            f"[yellow]{len(trust.spn_targets)} found[/yellow]",
+            f"[yellow]{len(trust.spn_targets)} found[/yellow]  [dim]{spns}[/dim]",
+        )
+    # Shared accounts (password reuse)
+    if hasattr(trust, "shared_accounts") and trust.shared_accounts:
+        accts = ", ".join(
+            a.samaccountname for a in trust.shared_accounts[:5]
+        )
+        if len(trust.shared_accounts) > 5:
+            accts += f" (+{len(trust.shared_accounts) - 5} more)"
+        table.add_row(
+            "Shared Accounts",
+            f"[yellow]{len(trust.shared_accounts)} found[/yellow]  [dim]{accts}[/dim]",
         )
 
     title = f"Trust: {trust.source_domain} {trust.direction.arrow} {trust.target_domain}"

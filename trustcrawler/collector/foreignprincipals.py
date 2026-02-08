@@ -1,4 +1,4 @@
-"""Enumerate ForeignSecurityPrincipals container for cross-trust group memberships."""
+"""Enumerate ForeignSecurityPrincipals in target domains for cross-trust group memberships."""
 
 from __future__ import annotations
 
@@ -13,23 +13,75 @@ if TYPE_CHECKING:
 
 
 def enumerate_foreign_principals(
-    conn: LDAPConnection,
+    source_conn: LDAPConnection,
     trust: Trust,
+    target_conn: LDAPConnection | None = None,
 ) -> list[ForeignPrincipal]:
-    """Enumerate foreign security principals related to a trust.
+    """Enumerate foreign security principals to find cross-trust group memberships.
 
-    Searches the ForeignSecurityPrincipals container in the source domain
-    for SIDs belonging to the trusted domain, then resolves their group
-    memberships.
+    For the attack path we need: "our users that have been added to groups
+    in the target domain". This means querying the TARGET domain's
+    ForeignSecurityPrincipals container for SIDs from OUR domain.
+
+    If a target_conn is available, queries the target domain (correct direction).
+    Falls back to querying the source domain (reverse direction) if target
+    is unreachable.
+
+    Args:
+        source_conn: LDAP connection to our source domain
+        trust: The trust relationship being analysed
+        target_conn: Optional LDAP connection to the target domain DC
+
+    Returns:
+        List of ForeignPrincipal objects representing our users in their groups
     """
-    base_dn = f"CN=ForeignSecurityPrincipals,{conn.auth.domain_dn}"
+    # Get our domain SID to search for in the target's FSP container
+    our_sid = source_conn.get_domain_sid()
 
-    # Build filter: find FSPs whose SID starts with the trusted domain's SID
-    # FSP objects have CN = SID of the foreign principal
+    if target_conn and our_sid:
+        # CORRECT: Query target domain for OUR SIDs in THEIR groups
+        target_dn = getattr(
+            target_conn, "_target_domain_dn",
+            target_conn.auth.domain_dn,
+        )
+        results = _query_fsp_container(
+            conn=target_conn,
+            base_dn=f"CN=ForeignSecurityPrincipals,{target_dn}",
+            sid_prefix=our_sid,
+            source_domain=trust.source_domain,
+        )
+        if results is not None:
+            return results
+
+    # FALLBACK: Query source domain for THEIR SIDs in OUR groups
+    # This is the reverse direction — still useful info but different
     if trust.target_sid:
-        search_filter = f"(&(objectClass=foreignSecurityPrincipal)(cn={trust.target_sid}-*))"
-    else:
-        search_filter = "(objectClass=foreignSecurityPrincipal)"
+        results = _query_fsp_container(
+            conn=source_conn,
+            base_dn=f"CN=ForeignSecurityPrincipals,{source_conn.auth.domain_dn}",
+            sid_prefix=trust.target_sid,
+            source_domain=trust.target_domain,
+        )
+        if results is not None:
+            # Tag these as reverse-direction findings
+            for r in results:
+                r.source_domain = f"{trust.target_domain} (in our groups)"
+            return results
+
+    return []
+
+
+def _query_fsp_container(
+    conn: LDAPConnection,
+    base_dn: str,
+    sid_prefix: str,
+    source_domain: str,
+) -> list[ForeignPrincipal] | None:
+    """Query a ForeignSecurityPrincipals container for SIDs with a given prefix.
+
+    Returns None on connection/search failure (vs empty list = searched, found nothing).
+    """
+    search_filter = f"(&(objectClass=foreignSecurityPrincipal)(cn={sid_prefix}-*))"
 
     try:
         entries = conn.search(
@@ -39,7 +91,7 @@ def enumerate_foreign_principals(
             search_scope=ldap3.SUBTREE,
         )
     except Exception:
-        return []
+        return None
 
     principals = []
     for entry in entries:
@@ -47,51 +99,14 @@ def enumerate_foreign_principals(
         dn = _get_str(entry, "distinguishedName")
         member_of = _get_list(entry, "memberOf")
 
-        # Filter to only the target domain's SID prefix
-        if trust.target_sid and not sid.startswith(trust.target_sid):
+        if not sid.startswith(sid_prefix):
             continue
 
         principal = ForeignPrincipal(
             sid=sid,
             dn=dn,
             member_of=member_of,
-            source_domain=trust.target_domain,
-        )
-        principals.append(principal)
-
-    return principals
-
-
-def enumerate_all_foreign_principals(
-    conn: LDAPConnection,
-) -> list[ForeignPrincipal]:
-    """Enumerate all foreign security principals regardless of trust."""
-    base_dn = f"CN=ForeignSecurityPrincipals,{conn.auth.domain_dn}"
-
-    try:
-        entries = conn.search(
-            search_base=base_dn,
-            search_filter="(objectClass=foreignSecurityPrincipal)",
-            attributes=["cn", "distinguishedName", "memberOf"],
-            search_scope=ldap3.SUBTREE,
-        )
-    except Exception:
-        return []
-
-    principals = []
-    for entry in entries:
-        sid = _get_str(entry, "cn")
-        dn = _get_str(entry, "distinguishedName")
-        member_of = _get_list(entry, "memberOf")
-
-        # Skip well-known SIDs (S-1-5-11, etc.)
-        if not sid.startswith("S-1-5-21-"):
-            continue
-
-        principal = ForeignPrincipal(
-            sid=sid,
-            dn=dn,
-            member_of=member_of,
+            source_domain=source_domain,
         )
         principals.append(principal)
 

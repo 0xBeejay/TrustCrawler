@@ -124,46 +124,76 @@ def _forest_trust_paths(trust: Trust) -> list[AttackPath]:
 
     # Foreign group membership is the primary vector
     if trust.can_we_access_target:
-        paths.append(AttackPath(
-            name="Foreign Group Membership",
-            severity=Severity.HIGH,
-            description=(
-                f"Enumerate users/groups from {trust.source_domain} that have been "
-                f"added to groups in {trust.target_domain} via ForeignSecurityPrincipals. "
-                "This is the primary attack vector for cross-forest access."
-            ),
-            prerequisites=[
-                f"Valid credentials for {trust.source_domain}",
-            ],
-            notes=[
-                "Look for membership in Domain Admins, Administrators, or "
-                "other privileged groups in the target forest.",
-                "Even membership in non-privileged groups may grant access "
-                "to specific resources.",
-            ],
-            commands_key="foreign_membership",
-        ))
+        # If collector already ran and found nothing, downgrade to INFO
+        if hasattr(trust, "foreign_principals") and trust.foreign_principals is not None and len(trust.foreign_principals) == 0:
+            paths.append(AttackPath(
+                name="Foreign Group Membership",
+                severity=Severity.INFO,
+                description=(
+                    f"No foreign security principals from {trust.source_domain} were "
+                    f"found in groups in {trust.target_domain}. No cross-forest group "
+                    "membership to exploit."
+                ),
+                notes=[
+                    "Collector enumerated ForeignSecurityPrincipals and found none.",
+                ],
+                commands_key="",
+            ))
+        else:
+            paths.append(AttackPath(
+                name="Foreign Group Membership",
+                severity=Severity.HIGH,
+                description=(
+                    f"Enumerate users/groups from {trust.source_domain} that have been "
+                    f"added to groups in {trust.target_domain} via ForeignSecurityPrincipals. "
+                    "This is the primary attack vector for cross-forest access."
+                ),
+                prerequisites=[
+                    f"Valid credentials for {trust.source_domain}",
+                ],
+                notes=[
+                    "Look for membership in Domain Admins, Administrators, or "
+                    "other privileged groups in the target forest.",
+                    "Even membership in non-privileged groups may grant access "
+                    "to specific resources.",
+                ],
+                commands_key="foreign_membership",
+            ))
 
     # Cross-trust Kerberoasting
     if trust.can_we_access_target:
-        paths.append(AttackPath(
-            name="Cross-Trust Kerberoasting",
-            severity=Severity.MEDIUM,
-            description=(
-                f"Request TGS tickets for SPNs registered in {trust.target_domain}. "
-                "The inter-realm TGT allows requesting service tickets across the trust, "
-                "which can then be cracked offline."
-            ),
-            prerequisites=[
-                f"Valid credentials for {trust.source_domain}",
-                f"SPN targets in {trust.target_domain}",
-            ],
-            notes=[
-                "Cross-trust Kerberoasting uses the inter-realm trust key.",
-                "RC4 encryption on the trust makes cracking easier.",
-            ],
-            commands_key="cross_kerberoast",
-        ))
+        if hasattr(trust, "spn_targets") and trust.spn_targets is not None and len(trust.spn_targets) == 0:
+            paths.append(AttackPath(
+                name="Cross-Trust Kerberoasting",
+                severity=Severity.INFO,
+                description=(
+                    f"No SPN targets found in {trust.target_domain}. "
+                    "Cross-trust Kerberoasting is not viable without service accounts with SPNs."
+                ),
+                notes=[
+                    "Collector enumerated SPNs and found none.",
+                ],
+                commands_key="",
+            ))
+        else:
+            paths.append(AttackPath(
+                name="Cross-Trust Kerberoasting",
+                severity=Severity.MEDIUM,
+                description=(
+                    f"Request TGS tickets for SPNs registered in {trust.target_domain}. "
+                    "The inter-realm TGT allows requesting service tickets across the trust, "
+                    "which can then be cracked offline."
+                ),
+                prerequisites=[
+                    f"Valid credentials for {trust.source_domain}",
+                    f"SPN targets in {trust.target_domain}",
+                ],
+                notes=[
+                    "Cross-trust Kerberoasting uses the inter-realm trust key.",
+                    "RC4 encryption on the trust makes cracking easier.",
+                ],
+                commands_key="cross_kerberoast",
+            ))
 
     # Selective auth check
     if trust.selective_auth_enabled:
@@ -188,24 +218,38 @@ def _forest_trust_paths(trust: Trust) -> list[AttackPath]:
 
     # Cross-forest ADCS
     if trust.can_we_access_target:
-        paths.append(AttackPath(
-            name="Cross-Forest ADCS Abuse",
-            severity=Severity.HIGH,
-            description=(
-                f"Enumerate certificate templates in {trust.target_domain} that "
-                "allow enrollment from foreign principals. Vulnerable templates "
-                "(ESC1, ESC4, etc.) can be exploited cross-forest."
-            ),
-            prerequisites=[
-                f"Valid credentials for {trust.source_domain}",
-                f"ADCS deployed in {trust.target_domain}",
-            ],
-            notes=[
-                "Certificate templates are stored in the Configuration partition.",
-                "Cross-forest enrollment depends on template security settings.",
-            ],
-            commands_key="cross_adcs",
-        ))
+        if hasattr(trust, "cert_templates") and trust.cert_templates is not None and len(trust.cert_templates) == 0:
+            paths.append(AttackPath(
+                name="Cross-Forest ADCS Abuse",
+                severity=Severity.INFO,
+                description=(
+                    f"No vulnerable certificate templates found. "
+                    "Cross-forest ADCS abuse is not viable."
+                ),
+                notes=[
+                    "Collector enumerated ADCS templates and found none vulnerable.",
+                ],
+                commands_key="",
+            ))
+        else:
+            paths.append(AttackPath(
+                name="Cross-Forest ADCS Abuse",
+                severity=Severity.HIGH,
+                description=(
+                    f"Enumerate certificate templates in {trust.target_domain} that "
+                    "allow enrollment from foreign principals. Vulnerable templates "
+                    "(ESC1, ESC4, etc.) can be exploited cross-forest."
+                ),
+                prerequisites=[
+                    f"Valid credentials for {trust.source_domain}",
+                    f"ADCS deployed in {trust.target_domain}",
+                ],
+                notes=[
+                    "Certificate templates are stored in the Configuration partition.",
+                    "Cross-forest enrollment depends on template security settings.",
+                ],
+                commands_key="cross_adcs",
+            ))
 
     # TGT delegation
     if trust.tgt_delegation_allowed and trust.can_we_access_target:
@@ -236,19 +280,33 @@ def _external_trust_paths(trust: Trust) -> list[AttackPath]:
     paths = []
 
     if trust.can_we_access_target:
-        paths.append(AttackPath(
-            name="Foreign Group Membership",
-            severity=Severity.HIGH,
-            description=(
-                f"Enumerate foreign security principals from {trust.source_domain} "
-                f"that have been added to groups in {trust.target_domain}. "
-                "Primary attack vector for external trusts."
-            ),
-            prerequisites=[
-                f"Valid credentials for {trust.source_domain}",
-            ],
-            commands_key="foreign_membership",
-        ))
+        if hasattr(trust, "foreign_principals") and trust.foreign_principals is not None and len(trust.foreign_principals) == 0:
+            paths.append(AttackPath(
+                name="Foreign Group Membership",
+                severity=Severity.INFO,
+                description=(
+                    f"No foreign security principals from {trust.source_domain} were "
+                    f"found in groups in {trust.target_domain}."
+                ),
+                notes=[
+                    "Collector enumerated ForeignSecurityPrincipals and found none.",
+                ],
+                commands_key="",
+            ))
+        else:
+            paths.append(AttackPath(
+                name="Foreign Group Membership",
+                severity=Severity.HIGH,
+                description=(
+                    f"Enumerate foreign security principals from {trust.source_domain} "
+                    f"that have been added to groups in {trust.target_domain}. "
+                    "Primary attack vector for external trusts."
+                ),
+                prerequisites=[
+                    f"Valid credentials for {trust.source_domain}",
+                ],
+                commands_key="foreign_membership",
+            ))
 
     if not trust.sid_filtering_enabled:
         paths.append(AttackPath(
@@ -336,6 +394,65 @@ def _mit_trust_paths(trust: Trust) -> list[AttackPath]:
 def _common_cross_trust_paths(trust: Trust) -> list[AttackPath]:
     """Attack paths common to multiple trust types."""
     paths = []
+
+    # Cross-trust password reuse (shared accounts)
+    if hasattr(trust, "shared_accounts") and trust.shared_accounts is not None:
+        if len(trust.shared_accounts) > 0:
+            count = len(trust.shared_accounts)
+            sample = ", ".join(
+                a.samaccountname for a in trust.shared_accounts[:5]
+            )
+            if count > 5:
+                sample += f", ... (+{count - 5} more)"
+            paths.append(AttackPath(
+                name="Cross-Trust Password Reuse",
+                severity=Severity.MEDIUM,
+                description=(
+                    f"{count} user account(s) share the same sAMAccountName across "
+                    f"{trust.source_domain} and {trust.target_domain}. If credentials "
+                    "are reused, compromising the account in one domain grants access "
+                    "to the other."
+                ),
+                prerequisites=[
+                    "Credentials for a matching account in either domain",
+                ],
+                notes=[
+                    f"Matching accounts: {sample}",
+                    "Test with the same password/hash against the other domain.",
+                    "Service accounts and help desk users are common reuse targets.",
+                ],
+                commands_key="password_reuse",
+            ))
+        else:
+            paths.append(AttackPath(
+                name="Cross-Trust Password Reuse",
+                severity=Severity.INFO,
+                description=(
+                    "No matching sAMAccountNames found across the trust boundary. "
+                    "Password reuse lateral movement is unlikely."
+                ),
+                commands_key="",
+            ))
+
+    # BloodHound collection for any accessible trust
+    if trust.can_we_access_target:
+        paths.append(AttackPath(
+            name="Cross-Trust BloodHound Collection",
+            severity=Severity.INFO,
+            description=(
+                f"Collect BloodHound data from {trust.target_domain} for deeper "
+                "analysis. Reveals ACL attack paths, local admin rights, session "
+                "data, and group memberships that LDAP-only enumeration misses."
+            ),
+            prerequisites=[
+                f"Valid credentials for {trust.source_domain}",
+            ],
+            notes=[
+                "Cross-trust collection uses NTLM auth forwarded via the trust.",
+                "Useful for finding indirect paths (ACL chains, derivative admin).",
+            ],
+            commands_key="bloodhound_collect",
+        ))
 
     # RC4 encryption note
     if trust.uses_rc4:

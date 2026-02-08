@@ -11,9 +11,11 @@ from trustcrawler.analyser.classifier import classify_all
 from trustcrawler.analyser.paths import analyse_all_paths
 from trustcrawler.collector.adcs import enumerate_cert_templates
 from trustcrawler.collector.foreignprincipals import enumerate_foreign_principals
+from trustcrawler.collector.shared_accounts import enumerate_shared_accounts
 from trustcrawler.collector.spns import enumerate_spns
 from trustcrawler.collector.trusts import enumerate_trusts
-from trustcrawler.connection import AuthConfig, LDAPConnection
+from trustcrawler.analyser.models import TrustCategory
+from trustcrawler.connection import AuthConfig, LDAPConnection, connect_to_target
 from trustcrawler.output.console import TrustCrawlerOutput
 
 
@@ -35,6 +37,7 @@ from trustcrawler.output.console import TrustCrawlerOutput
 @click.option("--no-adcs", is_flag=True, help="Skip ADCS template enumeration")
 @click.option("--no-spns", is_flag=True, help="Skip SPN enumeration")
 @click.option("--no-foreign", is_flag=True, help="Skip foreign principal enumeration")
+@click.option("--brief", is_flag=True, help="Compact output — skip full command blocks")
 def main(
     domain: str,
     username: str | None,
@@ -48,6 +51,7 @@ def main(
     no_adcs: bool,
     no_spns: bool,
     no_foreign: bool,
+    brief: bool,
 ):
     """TrustCrawler - AD trust enumeration and abuse path analysis.
 
@@ -115,33 +119,127 @@ def main(
         output.print_info("Classifying trust types...")
         classify_all(trusts)
 
-        # Phase 3: Advanced collectors
+        # Filter trusts for collectors if --trust specified
+        collector_trusts = trusts
+        if focus_trust:
+            collector_trusts = [
+                t for t in trusts
+                if t.target_domain.upper() == focus_trust.upper()
+            ]
+            if not collector_trusts:
+                output.print_error(f"Trust to {focus_trust} not found.")
+                output.print_info("Available trusts:")
+                for t in trusts:
+                    output.print_info(f"  - {t.target_domain}")
+                return
+
+        # Phase 3: Connect to target DCs and run collectors
         output.print_section("Running Collectors")
 
-        if not no_foreign:
-            for trust in trusts:
-                fps = enumerate_foreign_principals(ldap_conn, trust)
-                trust.foreign_principals = fps
-                output.print_collector_status(
-                    f"Foreign principals ({trust.target_domain})", len(fps)
+        target_conns: dict[str, LDAPConnection | None] = {}
+
+        for trust in collector_trusts:
+            if not trust.can_we_access_target:
+                output.print_info(
+                    f"Skipping {trust.target_domain} (inbound only — cannot query)"
                 )
+                # Mark collectors as "ran but N/A" so paths downgrade correctly
+                trust.foreign_principals = []
+                trust.spn_targets = []
+                trust.cert_templates = []
+                continue
 
-        if not no_adcs:
-            templates = enumerate_cert_templates(ldap_conn)
-            output.print_collector_status("ADCS templates", len(templates))
-            # Attach templates to all trusts (they're forest-wide)
-            for trust in trusts:
-                trust.cert_templates = templates
+            # For intra-forest trusts, the source DC has most data
+            is_intra_forest = trust.category in (
+                TrustCategory.PARENT_CHILD, TrustCategory.TREE_ROOT
+            )
 
-        if not no_spns:
-            spn_targets = enumerate_spns(ldap_conn)
-            output.print_collector_status("SPN targets", len(spn_targets))
-            for trust in trusts:
-                trust.spn_targets = spn_targets
+            # Try to connect to the target DC for cross-domain queries
+            target_conn = None
+            if not is_intra_forest:
+                output.print_info(
+                    f"Resolving DC for {trust.target_domain}..."
+                )
+                target_conn = connect_to_target(auth, trust.target_domain)
+                if target_conn:
+                    output.print_info(
+                        f"Connected to {trust.target_domain} "
+                        f"({target_conn.auth.dc_ip})"
+                    )
+                else:
+                    output.print_info(
+                        f"Could not reach {trust.target_domain} DC — "
+                        f"falling back to source domain queries"
+                    )
+
+            target_conns[trust.target_domain] = target_conn
+
+            # Foreign principals
+            if not no_foreign:
+                fps = enumerate_foreign_principals(
+                    ldap_conn, trust, target_conn=target_conn,
+                )
+                trust.foreign_principals = fps
+                label = f"Foreign principals ({trust.target_domain})"
+                if target_conn:
+                    label += " [queried target]"
+                output.print_collector_status(label, len(fps))
+
+            # SPNs — per trust, query the target domain
+            if not no_spns:
+                spns = enumerate_spns(
+                    ldap_conn,
+                    target_domain=trust.target_domain,
+                    target_conn=target_conn,
+                )
+                trust.spn_targets = spns
+                label = f"SPN targets ({trust.target_domain})"
+                if target_conn:
+                    label += " [queried target]"
+                output.print_collector_status(label, len(spns))
+
+            # ADCS — for intra-forest, source DC has the Configuration partition
+            # For cross-forest, need target connection (source templates ≠ target's)
+            if not no_adcs:
+                if not is_intra_forest and not target_conn:
+                    # Cross-forest without target access — can't enumerate their templates
+                    trust.cert_templates = []
+                    output.print_info(
+                        f"ADCS templates ({trust.target_domain}): "
+                        f"skipped (no target DC connection)"
+                    )
+                else:
+                    templates = enumerate_cert_templates(
+                        ldap_conn, target_conn=target_conn,
+                    )
+                    trust.cert_templates = templates
+                    label = f"ADCS templates ({trust.target_domain})"
+                    if target_conn:
+                        label += " [queried target]"
+                    output.print_collector_status(label, len(templates))
+
+            # Shared accounts (password reuse detection)
+            if target_conn:
+                shared = enumerate_shared_accounts(
+                    ldap_conn, domain, trust.target_domain,
+                    target_conn=target_conn,
+                )
+                trust.shared_accounts = shared
+                output.print_collector_status(
+                    f"Shared accounts ({trust.target_domain})",
+                    len(shared),
+                )
+            else:
+                trust.shared_accounts = []
 
         # Phase 4: Analyse attack paths
         output.print_info("Analysing attack paths...")
-        analyse_all_paths(trusts)
+        analyse_all_paths(collector_trusts)
+
+        # Clean up target connections
+        for tc in target_conns.values():
+            if tc:
+                tc.close()
 
         # Phase 5: Output results
         output.print_results(
@@ -149,6 +247,7 @@ def main(
             trusts=trusts,
             toolset=toolset,
             focus_trust=focus_trust,
+            brief=brief,
         )
 
     except Exception as e:

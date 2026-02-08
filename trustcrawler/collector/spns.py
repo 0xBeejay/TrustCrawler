@@ -14,15 +14,33 @@ if TYPE_CHECKING:
 
 def enumerate_spns(
     conn: LDAPConnection,
-    domain: str | None = None,
+    target_domain: str | None = None,
+    target_conn: LDAPConnection | None = None,
 ) -> list[SPNTarget]:
     """Enumerate user accounts with SPNs set (Kerberoastable accounts).
 
-    Finds user accounts (not computer accounts) with servicePrincipalName
-    set, which are candidates for Kerberoasting.
+    For cross-trust kerberoasting, we need SPNs in the TARGET domain.
+    If a target_conn is provided, queries the target domain.
+    Falls back to the source domain connection.
+
+    Args:
+        conn: LDAP connection to source domain (fallback)
+        target_domain: The target domain name
+        target_conn: Optional LDAP connection to the target domain DC
     """
-    base_dn = conn.auth.domain_dn
-    target_domain = domain or conn.auth.domain
+    # Use target connection if available, otherwise source
+    query_conn = target_conn or conn
+
+    # Determine the base DN for the query
+    if target_conn and target_domain:
+        base_dn = getattr(
+            target_conn, "_target_domain_dn",
+            ",".join(f"DC={p}" for p in target_domain.split(".")),
+        )
+        domain_label = target_domain
+    else:
+        base_dn = conn.auth.domain_dn
+        domain_label = target_domain or conn.auth.domain
 
     # Find user accounts with SPNs (exclude computer accounts and krbtgt)
     search_filter = (
@@ -37,7 +55,7 @@ def enumerate_spns(
     )
 
     try:
-        entries = conn.search(
+        entries = query_conn.search(
             search_base=base_dn,
             search_filter=search_filter,
             attributes=[
@@ -60,7 +78,7 @@ def enumerate_spns(
             targets.append(SPNTarget(
                 samaccountname=sam,
                 spn=spn,
-                domain=target_domain,
+                domain=domain_label,
             ))
 
     return targets

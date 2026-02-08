@@ -25,23 +25,39 @@ CT_FLAG_ENROLLEE_SUPPLIES_SUBJECT_ALT_NAME = 0x10000
 
 def enumerate_cert_templates(
     conn: LDAPConnection,
+    target_conn: LDAPConnection | None = None,
 ) -> list[CertTemplate]:
     """Enumerate certificate templates from the Configuration partition.
+
+    For cross-forest trusts, queries the target forest's Configuration
+    partition via target_conn. For intra-forest, uses the source connection
+    (Configuration partition replicates forest-wide).
 
     Looks for templates that could be abused cross-trust, focusing on:
     - ESC1: Enrollee supplies subject + client auth EKU
     - ESC4: Overly permissive template ACLs
     - Templates that allow enrollment from Authenticated Users or Domain Computers
     """
+    # Use target connection if available (cross-forest)
+    query_conn = target_conn or conn
+
     # Configuration partition is at the forest root level
-    config_dn = _get_config_dn(conn)
+    config_dn = _get_config_dn(query_conn)
     if not config_dn:
-        return []
+        # Fallback: try deriving from target domain DN
+        if target_conn:
+            target_dn = getattr(
+                target_conn, "_target_domain_dn",
+                target_conn.auth.domain_dn,
+            )
+            config_dn = f"CN=Configuration,{target_dn}"
+        else:
+            return []
 
     templates_base = f"CN=Certificate Templates,CN=Public Key Services,CN=Services,{config_dn}"
 
     try:
-        entries = conn.search(
+        entries = query_conn.search(
             search_base=templates_base,
             search_filter="(objectClass=pKICertificateTemplate)",
             attributes=[

@@ -130,6 +130,16 @@ class SPNTarget:
 
 
 @dataclass
+class SharedAccount:
+    """A user account with matching sAMAccountName across two domains."""
+    samaccountname: str
+    source_dn: str
+    target_dn: str
+    source_domain: str
+    target_domain: str
+
+
+@dataclass
 class Trust:
     """Represents a single AD trust relationship with all parsed attributes."""
     # Raw LDAP attributes
@@ -160,6 +170,7 @@ class Trust:
     foreign_principals: list[ForeignPrincipal] = field(default_factory=list)
     cert_templates: list[CertTemplate] = field(default_factory=list)
     spn_targets: list[SPNTarget] = field(default_factory=list)
+    shared_accounts: list[SharedAccount] = field(default_factory=list)
 
     def has_flag(self, flag: TrustAttributeFlag) -> bool:
         return bool(self.trust_attributes & flag.value)
