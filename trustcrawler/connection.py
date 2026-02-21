@@ -281,6 +281,7 @@ def connect_to_target(
     source_auth: AuthConfig,
     target_domain: str,
     target_dc_ip: str | None = None,
+    dns_server_ip: str | None = None,
 ) -> LDAPConnection | None:
     """Create an LDAP connection to a target domain DC.
 
@@ -291,11 +292,14 @@ def connect_to_target(
         source_auth: Auth config from the source domain
         target_domain: The target domain FQDN
         target_dc_ip: Optional DC IP (if None, tries DNS resolution)
+        dns_server_ip: Optional DNS server IP to use for resolution
+                       (e.g. an intermediate DC that knows the target's DNS)
 
     Returns:
         Connected LDAPConnection or None if unreachable
     """
-    dc_ip = target_dc_ip or resolve_dc_ip(target_domain, source_dc_ip=source_auth.dc_ip)
+    dns_ip = dns_server_ip or source_auth.dc_ip
+    dc_ip = target_dc_ip or resolve_dc_ip(target_domain, source_dc_ip=dns_ip)
     if not dc_ip:
         return None
 

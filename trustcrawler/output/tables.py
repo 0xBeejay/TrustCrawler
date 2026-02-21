@@ -92,17 +92,39 @@ def trust_detail_panel(trust: Trust) -> Panel:
         f"0x{trust.trust_attributes:X} ({_flags_summary(trust)})",
     )
 
+    # Child domains crawled
+    if trust.child_domains_crawled:
+        table.add_row(
+            "Child Domains",
+            "[cyan]"
+            + ", ".join(trust.child_domains_crawled)
+            + "[/cyan]  [dim](crawled for transitive findings)[/dim]",
+        )
+
     # Foreign principals summary
     if trust.foreign_principals:
-        details = ", ".join(
-            fp.sid.rsplit("-", 1)[-1] for fp in trust.foreign_principals[:5]
+        # Build per-principal detail lines
+        fp_details = []
+        for fp in trust.foreign_principals[:8]:
+            name = fp.resolved_name or f"RID {fp.sid.rsplit('-', 1)[-1]}"
+            # Extract short group names from memberOf DNs
+            groups = [_dn_to_short(g) for g in fp.member_of[:3]]
+            group_str = ", ".join(groups) if groups else "unknown group"
+            location = f" in {fp.found_in_domain}" if fp.found_in_domain else ""
+            fp_details.append(
+                f"[bold]{name}[/bold] -> {group_str}{location}"
+            )
+
+        if len(trust.foreign_principals) > 8:
+            fp_details.append(
+                f"[dim]... +{len(trust.foreign_principals) - 8} more[/dim]"
+            )
+
+        label = (
+            f"[green]{len(trust.foreign_principals)} found[/green]\n"
+            + "\n".join(f"  {d}" for d in fp_details)
         )
-        if len(trust.foreign_principals) > 5:
-            details += f" (+{len(trust.foreign_principals) - 5} more)"
-        table.add_row(
-            "Foreign Members",
-            f"[green]{len(trust.foreign_principals)} found[/green]  [dim]RIDs: {details}[/dim]",
-        )
+        table.add_row("Foreign Members", label)
     # ADCS templates
     if trust.cert_templates:
         names = ", ".join(t.name for t in trust.cert_templates[:5])
@@ -295,3 +317,23 @@ def _flags_summary(trust: Trust) -> str:
         if trust.has_flag(flag):
             flags.append(flag.name)
     return ", ".join(flags) if flags else "NONE"
+
+
+def _dn_to_short(dn: str) -> str:
+    """Extract a short name from a Distinguished Name.
+
+    CN=OpsAdmins,OU=Groups,DC=ops,DC=comply,DC=com -> OpsAdmins (ops.comply.com)
+    """
+    cn = ""
+    domain_parts = []
+    for component in dn.split(","):
+        component = component.strip()
+        if component.upper().startswith("CN=") and not cn:
+            cn = component[3:]
+        elif component.upper().startswith("DC="):
+            domain_parts.append(component[3:])
+
+    domain = ".".join(domain_parts) if domain_parts else ""
+    if cn and domain:
+        return f"{cn} ({domain})"
+    return cn or dn

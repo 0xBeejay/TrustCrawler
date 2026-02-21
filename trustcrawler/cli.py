@@ -10,11 +10,11 @@ from rich.console import Console
 from trustcrawler.analyser.classifier import classify_all
 from trustcrawler.analyser.paths import analyse_all_paths
 from trustcrawler.collector.adcs import enumerate_cert_templates
-from trustcrawler.collector.foreignprincipals import enumerate_foreign_principals
+from trustcrawler.collector.foreignprincipals import enumerate_foreign_principals, resolve_fsp_names
 from trustcrawler.collector.shared_accounts import enumerate_shared_accounts
 from trustcrawler.collector.spns import enumerate_spns
 from trustcrawler.collector.trusts import enumerate_trusts
-from trustcrawler.analyser.models import TrustCategory
+from trustcrawler.analyser.models import Trust, TrustCategory
 from trustcrawler.connection import AuthConfig, LDAPConnection, connect_to_target
 from trustcrawler.output.console import TrustCrawlerOutput
 
@@ -38,6 +38,7 @@ from trustcrawler.output.console import TrustCrawlerOutput
 @click.option("--no-spns", is_flag=True, help="Skip SPN enumeration")
 @click.option("--no-foreign", is_flag=True, help="Skip foreign principal enumeration")
 @click.option("--brief", is_flag=True, help="Compact output — skip full command blocks")
+@click.option("--no-crawl", is_flag=True, help="Skip recursive child domain crawling")
 def main(
     domain: str,
     username: str | None,
@@ -52,6 +53,7 @@ def main(
     no_spns: bool,
     no_foreign: bool,
     brief: bool,
+    no_crawl: bool,
 ):
     """TrustCrawler - AD trust enumeration and abuse path analysis.
 
@@ -232,6 +234,27 @@ def main(
             else:
                 trust.shared_accounts = []
 
+            # Phase 3b: Recursive child domain crawl
+            # For cross-forest trusts, enumerate the target's trusts to discover
+            # child/sibling domains and run collectors against them too.
+            # This catches FSPs like JIM@source in OPS.target (child of target).
+            if not no_crawl and target_conn:
+                _crawl_child_domains(
+                    auth=auth,
+                    source_conn=ldap_conn,
+                    trust=trust,
+                    target_conn=target_conn,
+                    output=output,
+                    no_foreign=no_foreign,
+                    no_spns=no_spns,
+                    source_domain=domain,
+                )
+
+        # Phase 3c: Resolve FSP SIDs to account names
+        for trust in collector_trusts:
+            if trust.foreign_principals:
+                resolve_fsp_names(ldap_conn, trust.foreign_principals)
+
         # Phase 4: Analyse attack paths
         output.print_info("Analysing attack paths...")
         analyse_all_paths(collector_trusts)
@@ -255,6 +278,135 @@ def main(
         raise
     finally:
         ldap_conn.close()
+
+
+def _crawl_child_domains(
+    auth: AuthConfig,
+    source_conn: LDAPConnection,
+    trust: Trust,
+    target_conn: LDAPConnection,
+    output: TrustCrawlerOutput,
+    no_foreign: bool,
+    no_spns: bool,
+    source_domain: str,
+) -> None:
+    """Crawl child/sibling domains in the target's forest for transitive findings.
+
+    After connecting to a trusted domain (e.g. COMPLY.COM), this function:
+    1. Enumerates the target domain's own trusts
+    2. Identifies intra-forest child/sibling domains (e.g. OPS.COMPLY.COM)
+    3. Connects to each and runs FSP/SPN/shared account collectors
+    4. Tags results with found_in_domain and appends to the trust
+
+    This catches foreign group memberships in child domains that would
+    otherwise be missed (e.g. JIM@COMPLYEDGE.COM in a group in OPS.COMPLY.COM
+    when only the COMPLYEDGE.COM -> COMPLY.COM forest trust is direct).
+    """
+    target_domain = getattr(
+        target_conn, "_target_domain",
+        target_conn.auth.domain,
+    )
+
+    # Enumerate trusts from the target domain's perspective
+    try:
+        output.print_info(
+            f"Crawling {target_domain}'s forest for child domains..."
+        )
+        target_trusts = enumerate_trusts(target_conn, target_domain)
+    except Exception:
+        output.print_info(
+            f"Could not enumerate {target_domain}'s trusts — skipping child crawl"
+        )
+        return
+
+    if not target_trusts:
+        return
+
+    # Classify to identify intra-forest child/sibling domains
+    classify_all(target_trusts)
+
+    # Filter: only intra-forest domains, skip our own domain and the target itself
+    crawl_targets = []
+    for tt in target_trusts:
+        if tt.target_domain.upper() == source_domain.upper():
+            continue
+        if tt.target_domain.upper() == target_domain.upper():
+            continue
+        if tt.category not in (TrustCategory.PARENT_CHILD, TrustCategory.TREE_ROOT):
+            continue
+        crawl_targets.append(tt)
+
+    if not crawl_targets:
+        output.print_info(
+            f"No child/sibling domains found in {target_domain}'s forest"
+        )
+        return
+
+    output.print_info(
+        f"Found {len(crawl_targets)} child/sibling domain(s) "
+        f"in {target_domain}'s forest"
+    )
+
+    for child_trust in crawl_targets:
+        child_domain = child_trust.target_domain
+
+        # Resolve child DC via the target DC (it knows its own forest's DNS)
+        output.print_info(f"  Connecting to {child_domain}...")
+        child_conn = connect_to_target(
+            auth, child_domain,
+            dns_server_ip=target_conn.auth.dc_ip,
+        )
+
+        if not child_conn:
+            output.print_info(
+                f"  Could not reach {child_domain} — skipping"
+            )
+            continue
+
+        output.print_info(
+            f"  Connected to {child_domain} ({child_conn.auth.dc_ip})"
+        )
+        trust.child_domains_crawled.append(child_domain)
+
+        try:
+            # FSP collector — look for our domain's SIDs in child domain's groups
+            if not no_foreign:
+                fps = enumerate_foreign_principals(
+                    source_conn, trust, target_conn=child_conn,
+                )
+                for fp in fps:
+                    fp.found_in_domain = child_domain
+                trust.foreign_principals.extend(fps)
+                output.print_collector_status(
+                    f"  Foreign principals ({child_domain}) [child domain]",
+                    len(fps),
+                )
+
+            # SPN collector — Kerberoastable accounts in child domain
+            if not no_spns:
+                spns = enumerate_spns(
+                    source_conn,
+                    target_domain=child_domain,
+                    target_conn=child_conn,
+                )
+                trust.spn_targets.extend(spns)
+                output.print_collector_status(
+                    f"  SPN targets ({child_domain}) [child domain]",
+                    len(spns),
+                )
+
+            # Shared accounts in child domain
+            shared = enumerate_shared_accounts(
+                source_conn, source_domain, child_domain,
+                target_conn=child_conn,
+            )
+            trust.shared_accounts.extend(shared)
+            output.print_collector_status(
+                f"  Shared accounts ({child_domain}) [child domain]",
+                len(shared),
+            )
+        finally:
+            child_conn.close()
 
 
 if __name__ == "__main__":

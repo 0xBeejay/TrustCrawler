@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import struct
 from typing import TYPE_CHECKING
 
 import ldap3
@@ -135,3 +136,67 @@ def _get_list(entry, attr: str) -> list[str]:
         return [str(val)] if val else []
     except (KeyError, ldap3.core.exceptions.LDAPKeyError):
         return []
+
+
+def resolve_fsp_names(
+    source_conn: LDAPConnection,
+    principals: list[ForeignPrincipal],
+) -> None:
+    """Resolve ForeignPrincipal SIDs to sAMAccountNames by querying the source domain.
+
+    FSP objects in AD only contain the SID, not the account name. This function
+    queries the source domain for each SID to get the actual username/group name.
+
+    Modifies principals in-place, setting resolved_name on each.
+    """
+    if not principals:
+        return
+
+    base_dn = source_conn.auth.domain_dn
+
+    for fp in principals:
+        if fp.resolved_name:
+            continue
+
+        sid_hex = _sid_to_ldap_hex(fp.sid)
+        if not sid_hex:
+            continue
+
+        try:
+            entries = source_conn.search(
+                search_base=base_dn,
+                search_filter=f"(objectSid={sid_hex})",
+                attributes=["sAMAccountName"],
+                search_scope=ldap3.SUBTREE,
+            )
+            if entries:
+                name = _get_str(entries[0], "sAMAccountName")
+                if name:
+                    fp.resolved_name = name
+        except Exception:
+            continue
+
+
+def _sid_to_ldap_hex(sid_str: str) -> str | None:
+    """Convert a SID string (S-1-5-21-...) to LDAP binary hex filter format.
+
+    AD stores objectSid as binary. To search by SID, we need the hex-escaped
+    binary representation: \\01\\05\\00\\00\\00\\00\\00\\05\\15\\00\\00\\00...
+    """
+    try:
+        parts = sid_str.split("-")
+        if len(parts) < 4 or parts[0] != "S":
+            return None
+
+        revision = int(parts[1])
+        authority = int(parts[2])
+        sub_authorities = [int(x) for x in parts[3:]]
+
+        sid_bytes = struct.pack("BB", revision, len(sub_authorities))
+        sid_bytes += authority.to_bytes(6, "big")
+        for sa in sub_authorities:
+            sid_bytes += struct.pack("<I", sa)
+
+        return "".join(f"\\{b:02x}" for b in sid_bytes)
+    except (ValueError, IndexError, struct.error):
+        return None

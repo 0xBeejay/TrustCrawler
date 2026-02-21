@@ -88,6 +88,17 @@ def render_trust_map(source_domain: str, trusts: list[Trust]) -> Panel:
                     f"       {pipe}         [dim]{details}[/dim]"
                 )
 
+            # Show child domains discovered via recursive crawl
+            if trust.child_domains_crawled:
+                for j, child in enumerate(trust.child_domains_crawled):
+                    child_last = j == len(trust.child_domains_crawled) - 1
+                    child_conn = "└" if child_last else "├"
+                    lines.append(
+                        f"       {pipe}         {child_conn}── "
+                        f"[dim cyan]{child}[/dim cyan]"
+                        f"  [dim](child domain — crawled)[/dim]"
+                    )
+
     lines.append("")
 
     content = "\n".join(lines)

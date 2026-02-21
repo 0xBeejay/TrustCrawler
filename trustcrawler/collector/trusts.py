@@ -53,7 +53,9 @@ def enumerate_trusts(conn: LDAPConnection, source_domain: str) -> list[Trust]:
     Returns:
         List of Trust objects with raw attributes populated
     """
-    search_base = f"CN=System,{conn.auth.domain_dn}"
+    # Use target domain DN if this is a cross-trust connection
+    domain_dn = getattr(conn, "_target_domain_dn", conn.auth.domain_dn)
+    search_base = f"CN=System,{domain_dn}"
 
     attributes = [
         "trustPartner",

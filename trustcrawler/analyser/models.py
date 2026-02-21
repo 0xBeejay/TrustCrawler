@@ -110,6 +110,8 @@ class ForeignPrincipal:
     dn: str
     member_of: list[str] = field(default_factory=list)
     source_domain: str = ""
+    found_in_domain: str = ""  # Which domain's FSP container this was found in
+    resolved_name: str = ""    # sAMAccountName resolved from SID via source domain
 
 
 @dataclass
@@ -171,6 +173,9 @@ class Trust:
     cert_templates: list[CertTemplate] = field(default_factory=list)
     spn_targets: list[SPNTarget] = field(default_factory=list)
     shared_accounts: list[SharedAccount] = field(default_factory=list)
+
+    # Recursive crawl tracking
+    child_domains_crawled: list[str] = field(default_factory=list)
 
     def has_flag(self, flag: TrustAttributeFlag) -> bool:
         return bool(self.trust_attributes & flag.value)

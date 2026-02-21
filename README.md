@@ -10,6 +10,7 @@ Built for pentesters and red teamers working in multi-domain/multi-forest Active
 - **Trust Classification** — Identifies Parent-Child, Tree-Root, Forest, External, PAM/PIM, and MIT Kerberos trusts from the attribute bitmask
 - **SID Filtering Analysis** — Determines if SID filtering is enabled/disabled and what that means for each trust type
 - **Cross-Trust Querying** — Connects to target domain DCs across trust boundaries via NTLM forwarding to enumerate their data directly
+- **Recursive Child Domain Crawling** — Enumerates the target forest's child/sibling domains and runs collectors against them, catching transitive group memberships (e.g. user@forest-A in a group in child.forest-B)
 - **Attack Path Engine** — Maps viable attacks per trust with context-aware severity (downgrades to INFO when collectors confirm a path isn't viable)
 - **Battle-Tested Commands** — Real-world tested command generation that handles AES-only KDCs, proxychains routing, cross-domain LDAP quirks, and Rubeus hash format issues
 - **Advanced Collectors**:
@@ -87,6 +88,7 @@ trustcrawler -d corp.local -u admin -H :ntlmhash --dc 10.10.1.1 --no-adcs --no-s
 --no-adcs           Skip ADCS template enumeration
 --no-spns           Skip SPN enumeration
 --no-foreign        Skip foreign principal enumeration
+--no-crawl          Skip recursive child domain crawling
 ```
 
 ## Output
@@ -109,6 +111,16 @@ For cross-forest trusts, TrustCrawler establishes a separate LDAP connection to 
 - Matching sAMAccountNames (password reuse detection)
 
 Target DC resolution uses TCP DNS (port 53 TCP) via the source DC so it works through proxychains/SOCKS tunnels. Falls back gracefully when target DCs are unreachable.
+
+### Recursive Child Domain Crawling
+
+For cross-forest trusts, TrustCrawler also enumerates the target domain's own trusts to discover child/sibling domains within that forest. For each intra-forest domain found (e.g. `OPS.COMPLY.COM` as a child of `COMPLY.COM`), it:
+
+1. Resolves the child domain's DC via the target DC's DNS
+2. Connects using source credentials (NTLM forwarded through the trust chain)
+3. Runs FSP, SPN, and shared account collectors against the child domain
+
+This catches transitive group memberships that would otherwise be missed — for example, `JIM@COMPLYEDGE.COM` being a member of a group in `OPS.COMPLY.COM` when only the `COMPLYEDGE.COM → COMPLY.COM` forest trust is direct. Use `--no-crawl` to skip this.
 
 ## Trust Categories
 
